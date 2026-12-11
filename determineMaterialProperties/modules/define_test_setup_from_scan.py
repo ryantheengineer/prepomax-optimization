@@ -16,7 +16,8 @@ import trimesh
 import shutil
 import yaml
 
-SETUP_CONFIG = "setup_config.yaml"
+SETUP_CONFIG = "project_config.yaml"
+# SETUP_CONFIG = "setup_config.yaml"
 
 def create_plane_mesh(plane_model, inlier_cloud, plane_size=20.0, color=None):
     # Create a square plane oriented by the plane normal
@@ -1259,6 +1260,114 @@ def check_vertex_intersections(flex_mesh, all_meshes, threshold=1e-4):
 
     return intersections
 
+#### Specimen registration: place the full specimen scan onto the partial
+#### specimen that was captured in the fixture scan
+
+def _plane_dist(pts, plane):
+    n = np.asarray(plane[:3], float); s = np.linalg.norm(n)
+    return np.abs(pts @ (n / s) + plane[3] / s)
+
+def extract_partial_specimen(fixture_mesh, planes, voxel=1.0, base_clearance=5.0,
+                             plane_clearance=2.0, n_samples=200000):
+    """Return the points of the aligned fixture scan that belong to the specimen.
+
+    planes: [base, X1..X4 (any order), anvil_face_a, anvil_face_b] in the global frame.
+    Removes the base rails (anything within base_clearance of the base plane or below it)
+    and points lying on the support faces, anvil side walls and anvil faces.
+    """
+    pcd = fixture_mesh.sample_points_uniformly(number_of_points=n_samples)
+    pcd = pcd.voxel_down_sample(voxel)
+    pts = np.asarray(pcd.points)
+    base = np.asarray(planes[0], float)
+    nb = base[:3] / np.linalg.norm(base[:3]); db = base[3] / np.linalg.norm(base[:3])
+    if nb[2] < 0: nb, db = -nb, -db
+    height = pts @ nb + db
+    keep = height > base_clearance
+    for p in planes[1:]:
+        keep &= _plane_dist(pts, p) > plane_clearance
+    return pcd.select_by_index(np.where(keep)[0])
+
+def _pca_frame(pts):
+    c = pts.mean(0)
+    w, v = np.linalg.eigh(np.cov((pts - c).T))
+    v = v[:, np.argsort(w)[::-1]]
+    if np.linalg.det(v) < 0: v[:, 2] *= -1
+    return c, v
+
+def register_specimen_to_fixture(specimen_mesh, partial_pcd, voxel=1.0, verbose=False):
+    """Find the rigid transform that places specimen_mesh onto the partial specimen
+    seen in the fixture scan. ICP runs partial -> full specimen (every partial point
+    should have a match on the full specimen) from several PCA-based starts, then
+    the best result is inverted and applied to the specimen.
+
+    Returns (T_specimen, info) where T_specimen is 4x4 to apply to specimen_mesh.
+    """
+    spec = specimen_mesh.sample_points_uniformly(number_of_points=300000).voxel_down_sample(voxel)
+    spec.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=3 * voxel, max_nn=30))
+    src = copy.deepcopy(partial_pcd)
+    sp, pp = np.asarray(spec.points), np.asarray(src.points)
+    c_s, V_s = _pca_frame(sp)
+    c_p, V_p = _pca_frame(pp)
+
+    # Rotations that map the partial's PCA frame onto the specimen's PCA frame,
+    # for the 4 sign choices that keep the frame right-handed.
+    signs = [np.diag(s) for s in ([1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1])]
+    # Also allow a 90 deg swap of the two minor axes, since a partial scan of the
+    # top surface can have its minor axes in a different order than the full part.
+    swap = np.array([[1, 0, 0], [0, 0, 1], [0, -1, 0]], float)
+    starts = []
+    for S in signs:
+        for W in (np.eye(3), swap):
+            R = V_s @ S @ W @ V_p.T
+            for shift in (0.0, 1.0, -1.0):  # partial is one surface; centroid can sit off-center
+                t = c_s - R @ c_p + shift * 0.5 * np.ptp(sp @ V_s[:, 2]) * V_s[:, 2]
+                T = np.eye(4); T[:3, :3] = R; T[:3, 3] = t
+                starts.append(T)
+
+    loss = o3d.pipelines.registration.TukeyLoss(k=1.5 * voxel)
+    est = o3d.pipelines.registration.TransformationEstimationPointToPlane(loss)
+    results = []
+    for T0 in starts:
+        T = T0
+        for dist in (10 * voxel, 4 * voxel, 1.5 * voxel):
+            r = o3d.pipelines.registration.registration_icp(
+                src, spec, dist, T, est,
+                o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=60))
+            T = r.transformation
+        ev = o3d.pipelines.registration.evaluate_registration(src, spec, 1.0 * voxel, T)
+        results.append((T, ev))
+    results.sort(key=lambda r: (r[1].fitness, -r[1].inlier_rmse), reverse=True)
+    T_partial_to_spec, ev = results[0]
+
+    # Best fit among poses that are genuinely different (e.g. flipped end-for-end).
+    # A runner-up close to the winner means the match is ambiguous.
+    # Compared by how far the specimen itself moves (rotation angle and
+    # specimen-centroid shift), not by the raw transform translation.
+    def _differs(Ta, Tb):
+        Sa, Sb = np.linalg.inv(Ta), np.linalg.inv(Tb)
+        dR = Sa[:3, :3] @ Sb[:3, :3].T
+        ang = np.degrees(np.arccos(np.clip((np.trace(dR) - 1) / 2, -1, 1)))
+        shift = np.linalg.norm((Sa[:3, :3] @ c_s + Sa[:3, 3]) - (Sb[:3, :3] @ c_s + Sb[:3, 3]))
+        return ang > 5 or shift > 5
+    others = [r[1].fitness for r in results[1:] if _differs(r[0], T_partial_to_spec)]
+    runner_up = max(others) if others else 0.0
+    T_spec = np.linalg.inv(T_partial_to_spec)
+
+    # Residual: distance from each partial point to the moved specimen surface
+    moved = copy.deepcopy(spec).transform(T_spec)
+    d = np.asarray(src.compute_point_cloud_distance(moved))
+    info = dict(fitness=ev.fitness, inlier_rmse=ev.inlier_rmse,
+                median_dist=float(np.median(d)), p90_dist=float(np.percentile(d, 90)),
+                n_partial=len(pp), n_starts=len(starts),
+                runner_up_fitness=runner_up)
+    if verbose:
+        print(f"[specimen registration] fitness={ev.fitness:.3f} (fraction of partial pts within {voxel} mm), "
+              f"rmse={ev.inlier_rmse:.3f} mm, median={info['median_dist']:.3f} mm, p90={info['p90_dist']:.3f} mm, "
+              f"next-best different pose fitness={runner_up:.3f}")
+    if ev.fitness < 0.8 or runner_up > ev.fitness - 0.1:
+        print("[specimen registration] WARNING: weak or ambiguous fit - check the overlay window")
+    return T_spec, info
+
 def create_model(fixture_scan_path, specimen_scan_path, output_path, visualization=False, verbose=False):
     # Load and validate setup filepaths
     try:
@@ -1390,35 +1499,6 @@ def create_model(fixture_scan_path, specimen_scan_path, output_path, visualizati
             pre_minimal_rotation_mesh.paint_uniform_color([0, 0, 1]),
             axis], window_name="Transformed Reference Mesh (pre-minimal rotation is blue)")
 
-    # Load and align matched specimen
-    # matched_specimen_scan_path = "E:/Fixture Scans/specimen.stl"
-    matched_specimen_mesh = load_mesh(specimen_scan_path, verbose=verbose)
-    
-    # Old method: assume the specimen mesh starts from a completely different orientation
-    # aligned_specimen_mesh = align_tgt_to_ref_meshes(transformed_reference_mesh, matched_specimen_mesh, visualize=visualization, verbose=verbose)
-    
-    # New method (CrealityScan method): Assume the specimen mesh starts from
-    # the same orientation and location as the test fixture mesh, and use the
-    # same series of rotations and translations to orient the specimen.    
-    # === STEP 2: Translate to origin ===
-    matched_specimen_mesh.translate(-centroid)
-    
-    # === STEP 3: PCA alignment ===
-    matched_specimen_mesh.rotate(R_pca, center=(0, 0, 0))
-    
-    if R_flip is not None:
-        matched_specimen_mesh.rotate(R_flip, center=(0, 0, 0))
-    
-    # === STEP 4: Rotate 90° about +X ===
-    matched_specimen_mesh.rotate(R_90X, center=(0, 0, 0))
-    
-    # === STEP 5: Apply final minimal rotation matrix R ===
-    matched_specimen_mesh.rotate(R_planes, center=(0, 0, 0))
-    
-    # === RESULT ===
-    aligned_specimen_mesh = copy.deepcopy(matched_specimen_mesh)
-    
-    
     # Perform anvil alignment adjustment here (require specific spacing and orthogonal to base)
     # plane_indices = [x_plane_indices[1],
     #                  x_plane_indices[2],
@@ -1427,6 +1507,21 @@ def create_model(fixture_scan_path, specimen_scan_path, output_path, visualizati
     # inlier_clouds_list = [rotated_inlier_clouds[idx] for idx in plane_indices]
     
     optimized_anvil_planes, anvil_optimization_results = optimize_anvil_planes(rotated_planes, rotated_inlier_clouds)
+    
+    # Load the specimen scan and register it to the partial specimen in the
+    # (now globally aligned) fixture scan. The specimen scan can be in any
+    # position/orientation; it does not need to share the fixture scan's frame.
+    matched_specimen_mesh = load_mesh(specimen_scan_path, verbose=verbose)
+    partial_specimen_pcd = extract_partial_specimen(transformed_reference_mesh, optimized_anvil_planes)
+    T_specimen, specimen_reg_info = register_specimen_to_fixture(matched_specimen_mesh, partial_specimen_pcd, verbose=True)
+    aligned_specimen_mesh = copy.deepcopy(matched_specimen_mesh).transform(T_specimen)
+    
+    if visualization:
+        o3d.visualization.draw_geometries([
+            copy.deepcopy(transformed_reference_mesh).paint_uniform_color([0.7, 0.7, 0.7]),
+            copy.deepcopy(aligned_specimen_mesh).paint_uniform_color([0.1, 0.4, 0.9]),
+            copy.deepcopy(partial_specimen_pcd).paint_uniform_color([1, 0, 0])],
+            window_name=f"Specimen registration (blue = specimen, red = partial specimen in fixture scan), median gap {specimen_reg_info['median_dist']:.2f} mm")
     
     #### Create mesh models of support and anvil cylinders
     idx_outer1, idx_inner1, idx_inner2, idx_outer2 = identify_planes_along_x(optimized_anvil_planes[1:5])

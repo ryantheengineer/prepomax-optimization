@@ -18,7 +18,8 @@ import os
 import shutil
 import yaml
 
-SETUP_CONFIG = "setup_config.yaml"
+SETUP_CONFIG = "project_config.yaml"
+# SETUP_CONFIG = "setup_config.yaml"
 
 def create_jobs(poisson):
     # # PCA align the raw scan meshes

@@ -14,10 +14,10 @@ import copy
 import os
 from align_meshes import print_verbose
 
-def load_mesh_as_point_cloud(mesh_path):
+def load_mesh_as_point_cloud(mesh_path, number_of_points=10000):
     mesh = o3d.io.read_triangle_mesh(mesh_path)
     mesh.compute_vertex_normals()
-    pcd = mesh.sample_points_poisson_disk(number_of_points=10000)
+    pcd = mesh.sample_points_poisson_disk(number_of_points=number_of_points)
     return pcd
 
 def create_plane_mesh(plane_model, inlier_cloud, plane_size=20.0, color=None):
@@ -152,9 +152,15 @@ def detect_and_correct_pca(pcd):
         
         return peak_y
     
-    peak_y = find_y_peak(pcd, bins=200)
+    # Orientation check: only the base rails reach the far ends in X, so the
+    # ends of the cloud should sit below the middle (in this frame Y becomes
+    # Z after the 90 deg X rotation). If they sit above, the cloud is upside down.
+    pts = np.asarray(pcd.points)
+    x_abs = np.abs(pts[:, 0])
+    ends = x_abs > 0.8 * x_abs.max()
+    upside_down = np.median(pts[ends, 1]) > np.median(pts[:, 1])
     
-    if peak_y < 0:
+    if upside_down:
         rotation_angle = np.radians(180)
         axis_angle = np.array([rotation_angle, 0, 0])
         R_flip = o3d.geometry.get_rotation_matrix_from_axis_angle(axis_angle)
@@ -319,7 +325,9 @@ def detect_planes_by_axis_clustering(pcd, expected_counts,
         #     print(f"[WARN] Axis {axis_idx}: expected {expected} planes, found {len(filtered_data)} after filtering.")
         if len(filtered_data) > expected:
             # print(f"[WARN] Axis {axis_idx}: expected {expected} planes, found {len(filtered_data)} after filtering.")
-            filtered_data = [filtered_data[0]]
+            # Keep the planes with the most support (sequential RANSAC
+            # returns them roughly in descending inlier order)
+            filtered_data = sorted(filtered_data, key=lambda t: len(t[2]), reverse=True)[:expected]
         elif len(filtered_data) < expected:
             raise Exception(f"Did not find {expected} planes for Axis {axis_idx}")
         else:
@@ -332,7 +340,7 @@ def detect_planes_by_axis_clustering(pcd, expected_counts,
 
 def create_model(fixture_scan_path, expected_planes, visualization=True, verbose=False):
     print_verbose(f'Loading {os.path.basename(fixture_scan_path)}...', verbose)
-    pcd = load_mesh_as_point_cloud(fixture_scan_path)
+    pcd = load_mesh_as_point_cloud(fixture_scan_path, number_of_points=40000)
     
     print_verbose('Reorienting point cloud...', verbose)
     aligned_pcd, R_pca, R_90X, R_flip, centroid = prepare_scan_orientation(pcd, is_point_cloud=True)
