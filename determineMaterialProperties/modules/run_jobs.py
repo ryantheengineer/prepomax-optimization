@@ -7,7 +7,7 @@ Local Job Runner - Processes FEA jobs from local directories
 
 import yaml
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 import os
 import subprocess
 import sys
@@ -15,8 +15,10 @@ from pathlib import Path
 import time
 import uuid
 import shutil
+import argparse
 
-SETUP_CONFIG = "setup_config.yaml"
+SETUP_CONFIG = "project_config.yaml"
+# SETUP_CONFIG = "setup_config.yaml"
 
 def get_process_id():
     """
@@ -30,7 +32,7 @@ def claim_job(job_folder, process_id):
     Returns True if job was successfully claimed, False if already claimed.
     """
     lock_file = job_folder / '.lock'
-    claim_time = datetime.utcnow().isoformat()
+    claim_time = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
     
     # Create lock content with process info for debugging
     lock_content = json.dumps({
@@ -122,7 +124,7 @@ def create_error_file(job_folder, error_message, job_name=None):
     Create an error file in the job folder to document job failures.
     """
     try:
-        timestamp = datetime.utcnow().isoformat()
+        timestamp = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
         process_id = get_process_id()
         
         # Use job_name if available, otherwise use folder name
@@ -240,8 +242,12 @@ def process_job(job_folder, process_id):
             raise Exception(error_msg)
         
         print("✓ Optimization completed successfully")
-        if result.stdout:
-            print(f"STDOUT: {result.stdout}")
+        if result.stdout or result.stderr:
+            # Full output saved in the job folder rather than printed
+            output_file = job_folder / f"{job_name}_run_output.txt"
+            with open(output_file, "w", encoding="utf-8", errors="replace") as f:
+                f.write(f"STDOUT:\n{result.stdout}\n\nSTDERR:\n{result.stderr}")
+            print(f"  Full output saved to {output_file.name}")
         
     except subprocess.TimeoutExpired:
         raise Exception(f"Optimization script timed out after {timeout_hours} hours")
@@ -358,7 +364,12 @@ def main_processing_loop(jobs_root):
                         break  # Process one job at a time, then check for more
                         
                     except Exception as e:
-                        print(f"✗ Error processing job {job_folder.name}: {e}")
+                        # Keep the terminal short: first line only. The full text
+                        # (PrePoMax/CalculiX output, tracebacks) goes in the error file.
+                        lines = [l.strip() for l in str(e).strip().splitlines() if l.strip()] or [repr(e)]
+                        print(f"✗ Error processing job {job_folder.name}: {lines[0]}")
+                        if len(lines) > 1:
+                            print(f"  Cause: {lines[-1]}")
                         
                         # Create error file in the job folder
                         try:
@@ -431,6 +442,25 @@ if __name__ == "__main__":
         raise Exception(f"Failed to parse setup config YAML: {e}")
     
     jobs_root = setup_config["jobs_folder"]
+    
+    parser = argparse.ArgumentParser(description="Process FEA jobs from the jobs folder.")
+    parser.add_argument("--no-monitor", action="store_true",
+                        help="Don't open the live progress window (monitor_jobs.py)")
+    args = parser.parse_args()
+    
+    if not args.no_monitor:
+        # Live progress window in its own process: it only reads files, so it can't
+        # block the jobs, and closing it has no effect on them.
+        monitor_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "monitor_jobs.py")
+        if os.path.isfile(monitor_script):
+            try:
+                flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                subprocess.Popen([sys.executable, monitor_script, "--jobs-root", str(jobs_root)],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 creationflags=flags)
+                print("Opened progress window (monitor_jobs.py)")
+            except Exception as e:
+                print(f"Could not open progress window: {e}")
     # jobs_root = "G:/Shared drives/RockWell Shared/Rockwell 3.0 Redesign Project/Strength + Performance/Flexural Stiffness Characterization/7 - Jobs"
     
     try:

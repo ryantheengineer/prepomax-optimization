@@ -29,6 +29,26 @@ logger = logging.getLogger(__name__)
 
 optHistory = np.empty((0, 3))
 
+# Progress file read by monitor_jobs.py (one row when an iteration starts,
+# another when it finishes). Overwritten at the first iteration of each run.
+HISTORY_FILENAME = "optimization_history.csv"
+_history_started = False
+
+def _log_history(results_directory, iteration, status, modulus,
+                 stiffness="", target="", diff="", r_value="", seconds=""):
+    """Append one row to the progress CSV. Never lets a logging problem stop the optimization."""
+    global _history_started
+    try:
+        path = os.path.join(results_directory, HISTORY_FILENAME)
+        mode = "a" if _history_started else "w"
+        with open(path, mode) as f:
+            if not _history_started:
+                f.write("timestamp,iteration,status,modulus,fea_stiffness,target_stiffness,abs_difference,r_value,seconds\n")
+            f.write(f"{time.time():.1f},{iteration},{status},{modulus},{stiffness},{target},{diff},{r_value},{seconds}\n")
+        _history_started = True
+    except Exception as e:
+        logger.warning(f"Could not write {HISTORY_FILENAME}: {e}")
+
 def estimate_preload_displacement(target_stl):
     mesh = trimesh.load_mesh(target_stl)
 
@@ -108,6 +128,9 @@ def objective_fun(modulus, params):
     global optHistory
 
     tStart = time.time()
+    iteration = len(optHistory) + 1
+    _log_history(params['results_directory'], iteration, "running", modulus,
+                 target=params['target_stiffness'])
 
     # print('\n\n')
     # print('#'*60)
@@ -257,5 +280,8 @@ def objective_fun(modulus, params):
     # fig.tight_layout()  # to ensure the right y-label is not slightly clipped
     
     # plt.show()
+
+    _log_history(results_directory, iteration, "done", modulus, regression_modulus,
+                 target_stiffness, diff, r_value, round(deltaTime, 1))
 
     return diff

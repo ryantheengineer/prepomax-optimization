@@ -17,11 +17,89 @@ import pandas as pd
 import os
 import shutil
 import yaml
+import argparse
+import json
+import tempfile
 
 SETUP_CONFIG = "project_config.yaml"
 # SETUP_CONFIG = "setup_config.yaml"
 
-def create_jobs(poisson):
+QUAD_REMESH_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "quad_remesh_test_mesh.py")
+
+def quad_mesh_path(test_mesh, quad_meshes_folder):
+    """Path the quad-remeshed version of a test-specific mesh is saved to (same file name)."""
+    return os.path.join(quad_meshes_folder, os.path.basename(test_mesh)).replace("\\", "/")
+
+def mesh_for_job(test_mesh, quad_meshes_folder):
+    """
+    Use the quad mesh from quad_meshes_folder if one exists that is newer than the
+    test-specific mesh (i.e. made from it in this run); otherwise the test-specific mesh.
+    """
+    if quad_meshes_folder:
+        quad = quad_mesh_path(test_mesh, quad_meshes_folder)
+        if os.path.isfile(quad) and os.path.getmtime(quad) >= os.path.getmtime(test_mesh):
+            return quad
+    return test_mesh
+
+def manual_quad_remesh_pause():
+    input("Pausing here to allow manual quad remeshing... Press Enter to continue")
+    input("Press Enter to confirm that all test mesh files have had quad remesh applied to them.")
+
+def auto_quad_remesh(test_data_filepath, blender_exe, quad_meshes_folder, target_count=50000, adaptive_size=50):
+    """
+    Quad remesh each test-specific mesh created by create_models() in Blender,
+    one at a time, saving the result to quad_meshes_folder under the same file
+    name (the test-specific mesh itself is not changed). Blender opens with the
+    result for inspection; closing it moves on to the next mesh.
+    Returns the list of meshes that failed.
+    """
+    if not quad_meshes_folder:
+        raise KeyError(f"No quad mesh folder set. Add a 'quad_meshes_folder' line to {SETUP_CONFIG}, "
+                       f"or use --quad-remesh manual.")
+    os.makedirs(quad_meshes_folder, exist_ok=True)
+    if not blender_exe:
+        raise KeyError(f"No Blender executable set. Add a 'blender_executable' line to {SETUP_CONFIG}, "
+                       f"or use --quad-remesh manual.")
+    if not os.path.isfile(blender_exe):
+        raise FileNotFoundError(f"Blender not found at {blender_exe}. Check 'blender_executable' in "
+                                f"{SETUP_CONFIG}, or use --quad-remesh manual.")
+    if not os.path.isfile(QUAD_REMESH_SCRIPT):
+        raise FileNotFoundError(f"Missing {QUAD_REMESH_SCRIPT}")
+    
+    # Same rows create_models() processes
+    df_test_data = pd.read_excel(test_data_filepath)
+    meshes = [row["Test Specific Mesh File"] for _, row in df_test_data.iterrows()
+              if row["Final Model"] != True and isinstance(row["Test Specific Mesh File"], str)]
+    
+    failed = []
+    status_dir = tempfile.mkdtemp(prefix="quad_remesh_status_")
+    for i, mesh_path in enumerate(meshes, 1):
+        print(f"\n[Quad remesh {i}/{len(meshes)}] {os.path.basename(mesh_path)}")
+        print("  Blender will open, remesh, and save the file. Inspect the result, then close Blender to continue.")
+        status_path = os.path.join(status_dir, f"{i:03d}.json")
+        out_path = quad_mesh_path(mesh_path, quad_meshes_folder)
+        # Remove a quad mesh left from an earlier run so a failed remesh can't be mistaken for a new one
+        if os.path.isfile(out_path):
+            os.remove(out_path)
+        subprocess.run([blender_exe, "--python", QUAD_REMESH_SCRIPT, "--",
+                        mesh_path, out_path, status_path,
+                        "--target-count", str(target_count), "--adaptive-size", str(adaptive_size)])
+        try:
+            with open(status_path) as f:
+                status = json.load(f)
+        except Exception:
+            status = {"ok": False, "stage": "start", "message": "Blender closed without reporting a result"}
+        if status.get("ok"):
+            print(f"  OK: {status['log'].get('joined', {}).get('faces', '?')} faces written to {out_path}")
+            for key in ("warning_print3d", "warning_folds"):
+                if key in status.get("log", {}):
+                    print(f"  WARNING: {key}: {status['log'][key]}")
+        else:
+            print(f"  FAILED at '{status.get('stage')}': {status.get('message')}")
+            failed.append(mesh_path)
+    return failed
+
+def create_jobs(poisson, quad_remesh="auto", blender_exe=None):
     # # PCA align the raw scan meshes
     # raw_scans_folder = "G:/Shared drives/RockWell Shared/Rockwell Redesign Project/Strength + Performance/Flexural Stiffness Characterization/1 - Raw Scans"
     # aligned_scans_folder = "G:/Shared drives/RockWell Shared/Rockwell Redesign Project/Strength + Performance/Flexural Stiffness Characterization/2 - Aligned Scans"
@@ -75,8 +153,19 @@ def create_jobs(poisson):
     visualization=True
     create_models(test_data_filepath, scanned_fixtures_folder, scanned_specimens_folder, prepared_meshes_folder, visualization=visualization)
     
-    input("Pausing here to allow manual quad remeshing... Press Enter to continue")
-    input("Press Enter to confirm that all test mesh files have had quad remesh applied to them.")
+    if quad_remesh == "manual":
+        manual_quad_remesh_pause()
+    else:
+        # Blender path comes from project_config.yaml unless overridden with --blender
+        blender_exe = blender_exe or setup_config.get("blender_executable")
+        failed = auto_quad_remesh(test_data_filepath, blender_exe, setup_config.get("quad_meshes_folder"))
+        if failed:
+            print("\nAutomatic quad remesh failed for these test meshes:")
+            for f in failed:
+                print(f"  {f}")
+            print("Remesh them manually now, then continue. Save each one to the quad meshes folder "
+                  f"({setup_config.get('quad_meshes_folder')}) with the same file name.")
+            manual_quad_remesh_pause()
     
     
     # Create job folders with YAML config files and the test-specific meshes
@@ -99,7 +188,8 @@ def create_jobs(poisson):
         
         # Place the correct test mesh in the folder
         test_mesh = row["Test Specific Mesh File"]
-        print(f"Copying {os.path.basename(test_mesh)} into {job_folder}")
+        test_mesh = mesh_for_job(test_mesh, setup_config.get("quad_meshes_folder"))
+        print(f"Copying {test_mesh} into {job_folder}")
         destination_test_mesh = os.path.join(job_folder, os.path.basename(test_mesh))
         destination_test_mesh = destination_test_mesh.replace("\\","/")
         shutil.copy2(test_mesh, destination_test_mesh)
@@ -153,6 +243,14 @@ def create_jobs(poisson):
         
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Create FEA job folders from test data and scans.")
+    parser.add_argument("--quad-remesh", choices=["auto", "manual"], default="auto",
+                        help="auto (default): run Quad Remesher in Blender for each test mesh. "
+                             "manual: pause so the meshes can be remeshed by hand.")
+    parser.add_argument("--blender", default=None,
+                        help=f"Override the 'blender_executable' path in {SETUP_CONFIG} for this run")
+    args = parser.parse_args()
+    
     poisson = 0.3
     
-    create_jobs(poisson)
+    create_jobs(poisson, quad_remesh=args.quad_remesh, blender_exe=args.blender)

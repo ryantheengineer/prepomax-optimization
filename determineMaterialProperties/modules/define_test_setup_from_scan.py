@@ -16,8 +16,8 @@ import trimesh
 import shutil
 import yaml
 
-SETUP_CONFIG = "project_config.yaml"
-# SETUP_CONFIG = "setup_config.yaml"
+# SETUP_CONFIG = "project_config.yaml"
+SETUP_CONFIG = "setup_config.yaml"
 
 def create_plane_mesh(plane_model, inlier_cloud, plane_size=20.0, color=None):
     # Create a square plane oriented by the plane normal
